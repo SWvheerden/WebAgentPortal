@@ -20,7 +20,19 @@ Ask every question with the **AskUserQuestion** tool so the user can pick answer
 - Use `preview` when the options are concrete things the user should compare side by side (code snippets, schemas, layouts, config).
 - If a decision really is open-ended and can't be reduced to options, still offer your 2-3 best candidates. The user can pick "Other" and type.
 
-Before the tool call, you may write a short line of context (what this round covers, or any facts you found), but keep the questions themselves in the tool.
+Before the tool call, you may write a short line of context (what this round covers, or any facts you found), but keep the questions themselves in the tool. In the first round, add a one-line note that the user can type a question into "Other" to ask something before answering.
+
+## Counter-questions
+
+The user may answer a question with a question of their own (typed into "Other"), e.g. "What's the trade-off between A and B?" or "Why does this matter?". That is a **counter-question**, not an answer:
+
+- Do **not** record it as a decision, and do not move the frontier past that question.
+- Answer it directly in plain text. If answering needs a fact from the environment, look it up (or dispatch a sub-agent) first.
+- Then **re-ask the original question** with AskUserQuestion, with options updated if your answer changed them (e.g. a new option surfaced, or the recommendation shifted).
+- Answers to the other questions in the same tool call still count; only re-ask the ones that got a counter-question.
+- The user may chain several counter-questions on the same question. Keep answering and re-asking until they pick an answer.
+
+If an "Other" reply mixes an answer with a question, record the answer, answer the question, and only re-ask if the answer was unclear.
 
 ## Working the tree
 
@@ -41,4 +53,4 @@ The spec must include:
 - Any **constraints, facts found** by sub-agents, and **explicitly out-of-scope** items.
 - **Open risks or follow-ups**, if any.
 
-Only after the spec is printed, in that same message, use AskUserQuestion once to confirm (e.g. "Does the spec above match what you want?" with options "Looks right, proceed" / "Revisit a decision"). Do not act on it until the user confirms. If they revisit a decision, re-grill that branch, then print the updated spec in full again before asking again.
+Only after the spec is printed, in that same message, use AskUserQuestion once to confirm (e.g. "Does the spec above match what you want?" with options "Looks right, proceed" / "Revisit a decision"). Do not act on it until the user confirms. If they reply with a counter-question, answer it and ask for confirmation again, as above. If they revisit a decision, re-grill that branch, then print the updated spec in full again before asking again.
