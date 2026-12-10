@@ -254,8 +254,9 @@ const EXECUTED_KEYS: &[(&str, &str)] = &[
 /// `file://` URL — even though `config --get` showed the override had landed.
 /// Only `--upload-pack=git-upload-pack` suppressed it.
 ///
-/// So these are neither disarmed nor refused: [`fetch`] pins the argument, and
-/// `fetch` is the only command here that contacts a remote at all. Refusing
+/// So these are neither disarmed nor refused: the only two commands here that
+/// contact a remote pin the argument — [`fetch`] its `--upload-pack`, and
+/// [`delete_remote_branch`] its `--receive-pack`. Refusing
 /// them instead would make a repository with a legitimate custom upload-pack —
 /// which some corporate setups need — unusable.
 const FLAG_PROTECTED_KEYS: &[&str] = &["remote.*.uploadpack", "remote.*.receivepack"];
@@ -835,6 +836,76 @@ pub fn delete_branch(repo: &Path, branch: &str, force: bool) -> Result<()> {
     Ok(())
 }
 
+/// A branch on a remote: `name` is the branch as the remote calls it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteBranch {
+    pub remote: String,
+    pub name: String,
+}
+
+impl std::fmt::Display for RemoteBranch {
+    /// `origin/sw_fix_it`, which is also the short name of its tracking ref.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.remote, self.name)
+    }
+}
+
+/// The remote counterpart of a local branch: its configured upstream, or
+/// failing that a branch of the same name on `origin`.
+///
+/// `None` unless this repository has a remote-tracking ref for it — that is,
+/// the last fetch or push saw the branch there. Nothing contacts the remote.
+pub fn remote_branch(repo: &Path, branch: &str) -> Option<RemoteBranch> {
+    validate_ref(branch).ok()?;
+    let config = |key: &str| {
+        git_opt(
+            repo,
+            &["config", "--get", &format!("branch.{branch}.{key}")],
+        )
+    };
+    // An upstream on `.` is another local branch, not a remote one.
+    let upstream = config("remote")
+        .filter(|remote| remote != ".")
+        .zip(config("merge"))
+        .and_then(|(remote, merge)| {
+            Some(RemoteBranch {
+                remote,
+                name: merge.strip_prefix("refs/heads/")?.to_string(),
+            })
+        });
+    let candidate = upstream.unwrap_or_else(|| RemoteBranch {
+        remote: "origin".to_string(),
+        name: branch.to_string(),
+    });
+    validate_ref(&candidate.remote).ok()?;
+    validate_ref(&candidate.name).ok()?;
+    let tracking = format!("refs/remotes/{candidate}");
+    git_opt(repo, &["show-ref", "--verify", "--quiet", &tracking])?;
+    Some(candidate)
+}
+
+/// `git push <remote> :refs/heads/<name>`: delete a branch on its remote.
+///
+/// The refspec starts with `:`, and both parts are validated refs, so neither
+/// can be read as an option. `--receive-pack` is pinned for the same reason
+/// [`fetch`] pins `--upload-pack`: `-c` does not override a repository's
+/// `remote.*.receivepack`.
+pub fn delete_remote_branch(repo: &Path, target: &RemoteBranch) -> Result<()> {
+    validate_ref(&target.remote)?;
+    validate_ref(&target.name)?;
+    let refspec = format!(":refs/heads/{}", target.name);
+    git(
+        repo,
+        &[
+            "push",
+            "--receive-pack=git-receive-pack",
+            &target.remote,
+            &refspec,
+        ],
+    )?;
+    Ok(())
+}
+
 /// What deleting this agent would throw away.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SafetyReport {
@@ -895,11 +966,15 @@ impl SafetyReport {
 ///
 /// Never commits, never pushes: it only reports. Any git failure is an error,
 /// not an empty result — a check that cannot run must not read as "safe".
+///
+/// `going` is a remote branch the delete is about to remove: commits only it
+/// holds are not counted as pushed.
 pub fn safety_report(
     work_path: &Path,
     repo: &Path,
     branch: Option<&str>,
     base_ref: Option<&str>,
+    going: Option<&RemoteBranch>,
 ) -> Result<SafetyReport> {
     let uncommitted = lines(
         &git(work_path, &["status", "--porcelain"])
@@ -918,20 +993,15 @@ pub fn safety_report(
                 }
                 None => branch_oid,
             };
-            lines(
-                &git(
-                    repo,
-                    &[
-                        "log",
-                        "--oneline",
-                        "--no-decorate",
-                        &range,
-                        "--not",
-                        "--remotes",
-                    ],
-                )
-                .context("looking for unpushed commits")?,
-            )
+            // `--exclude` patterns for `--remotes` are relative to
+            // `refs/remotes/`, which is exactly the `remote/name` form.
+            let exclude = going.map(|target| format!("--exclude={target}"));
+            let mut args = vec!["log", "--oneline", "--no-decorate", &range, "--not"];
+            if let Some(exclude) = &exclude {
+                args.push(exclude);
+            }
+            args.push("--remotes");
+            lines(&git(repo, &args).context("looking for unpushed commits")?)
         }
         None => Vec::new(),
     };
@@ -1098,6 +1168,68 @@ mod tests {
         assert_eq!(list_branches(&repo.path), vec!["main".to_string()]);
     }
 
+    /// A pushed branch is found on its remote, its commits stop counting as
+    /// pushed once that remote branch is going, and it can be deleted there.
+    #[test]
+    fn a_pushed_branch_is_found_on_its_remote_and_deleted_there() {
+        let Some(repo) = init_repo() else { return };
+        let parent = repo
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let remote = parent.join("remote.git");
+        let remote_str = remote.to_string_lossy().to_string();
+        git(&parent, &["init", "-q", "--bare", &remote_str]).expect("bare remote");
+        git(&repo.path, &["remote", "add", "origin", &remote_str]).expect("add remote");
+        git(&repo.path, &["push", "-q", "origin", "main"]).expect("push main");
+
+        let wt = worktree_path(&parent, "repo", "pushed");
+        add_worktree(&repo.path, &wt, "sw_pushed", Some("main")).expect("add worktree");
+        std::fs::write(wt.join("new.txt"), "x").expect("write");
+        git(&wt, &["add", "."]).expect("add");
+        git(&wt, &["commit", "-q", "-m", "work"]).expect("commit");
+        assert_eq!(
+            remote_branch(&repo.path, "sw_pushed"),
+            None,
+            "not pushed yet"
+        );
+
+        git(&wt, &["push", "-q", "-u", "origin", "sw_pushed"]).expect("push");
+        let target = remote_branch(&repo.path, "sw_pushed").expect("found on origin");
+        assert_eq!(target.to_string(), "origin/sw_pushed");
+
+        let kept =
+            safety_report(&wt, &repo.path, Some("sw_pushed"), Some("main"), None).expect("report");
+        assert!(
+            kept.unpushed.is_empty(),
+            "the remote branch holds the commit"
+        );
+        let going = safety_report(
+            &wt,
+            &repo.path,
+            Some("sw_pushed"),
+            Some("main"),
+            Some(&target),
+        )
+        .expect("report");
+        assert_eq!(
+            going.unpushed.len(),
+            1,
+            "only the doomed remote branch held it"
+        );
+        assert!(!going.safe);
+
+        delete_remote_branch(&repo.path, &target).expect("delete on remote");
+        let listed = git(&repo.path, &["ls-remote", "--heads", &remote_str]).expect("ls-remote");
+        assert!(!listed.contains("sw_pushed"), "{listed}");
+        assert_eq!(
+            remote_branch(&repo.path, "sw_pushed"),
+            None,
+            "tracking ref went too"
+        );
+    }
+
     #[test]
     fn worktree_add_and_remove_round_trip() {
         let Some(repo) = init_repo() else { return };
@@ -1115,7 +1247,7 @@ mod tests {
         assert!(add_worktree(&repo.path, &wt, "sw_other", Some("main")).is_err());
 
         let report =
-            safety_report(&wt, &repo.path, Some("sw_fix_it"), Some("main")).expect("report");
+            safety_report(&wt, &repo.path, Some("sw_fix_it"), Some("main"), None).expect("report");
         assert!(report.safe, "fresh worktree should be safe: {report:?}");
         assert!(report.branch_empty_or_merged);
 
@@ -1244,7 +1376,7 @@ mod tests {
 
         std::fs::write(wt.join("scratch.txt"), "wip").expect("write");
         let report =
-            safety_report(&wt, &repo.path, Some("sw_risky"), Some("main")).expect("report");
+            safety_report(&wt, &repo.path, Some("sw_risky"), Some("main"), None).expect("report");
         assert!(!report.safe);
         assert_eq!(report.uncommitted.len(), 1);
         assert!(report.blocker().is_some_and(|b| b.contains("uncommitted")));
@@ -1252,7 +1384,7 @@ mod tests {
         git(&wt, &["add", "."]).expect("add");
         git(&wt, &["commit", "-q", "-m", "wip"]).expect("commit");
         let report =
-            safety_report(&wt, &repo.path, Some("sw_risky"), Some("main")).expect("report");
+            safety_report(&wt, &repo.path, Some("sw_risky"), Some("main"), None).expect("report");
         assert!(report.uncommitted.is_empty());
         assert_eq!(report.unpushed.len(), 1, "{report:?}");
         assert!(!report.safe);
@@ -1355,7 +1487,7 @@ mod tests {
 
         // The delete-preview path: `--output=<file>` here would write a file.
         let out = format!("--output={}", sentinel.display());
-        let err = safety_report(&repo.path, &repo.path, Some("main"), Some(&out))
+        let err = safety_report(&repo.path, &repo.path, Some("main"), Some(&out), None)
             .expect_err("must be refused");
         assert!(
             format!("{err:#}").contains("would read as an option"),
@@ -1397,7 +1529,7 @@ mod tests {
         // The base branch is renamed out from under the agent, so the range
         // cannot be resolved. That must not read as "nothing would be lost".
         git(&repo.path, &["branch", "-m", "main", "trunk"]).expect("rename");
-        let err = safety_report(&wt, &repo.path, Some("sw_closed"), Some("main"))
+        let err = safety_report(&wt, &repo.path, Some("sw_closed"), Some("main"), None)
             .expect_err("a failed check must be an error");
         let report = SafetyReport::failed(format!("{err:#}"));
         assert!(!report.safe);
@@ -1575,7 +1707,7 @@ mod tests {
         let _ = list_branches(&repo.path);
         let _ = repo_metadata(&repo.path);
         let _ = resolve_commit(&repo.path, "main");
-        let _ = safety_report(&repo.path, &repo.path, Some("main"), None);
+        let _ = safety_report(&repo.path, &repo.path, Some("main"), None, None);
         let _ = fetch(&repo.path);
         let wt = root.join("wt");
         let _ = add_worktree(&repo.path, &wt, "sw_poisoned", Some("main"));

@@ -840,6 +840,19 @@ remove worktree, offer to delete the branch. **Uncommitted changes or unpushed c
 refuse**, show exactly what would be lost, require an explicit "delete anyway".
 The branch survives Delete by default.
 
+After confirming, Delete asks three things, each defaulting to keep:
+
+- **The local branch** — only for a branch the agent created (`branch_is_new`). Deleting it
+  also removes the worktree, which has it checked out.
+- **The remote branch** — only when the repository has a remote-tracking ref for it (its
+  upstream, else `origin/<branch>`); nothing contacts the remote to find out. Deleted with
+  `git push --receive-pack=git-receive-pack <remote> :refs/heads/<name>`, before the local
+  branch, whose config names the upstream. This is the only push the server ever makes. When
+  both branches go, commits only the remote branch held count as unpushed.
+- **The worktree** — asked only when the local branch is kept. A kept worktree loses nothing,
+  so the safety check is skipped. The API default (`delete_worktree=true`) keeps the old
+  behaviour for clients that do not ask.
+
 A forced delete that `git worktree remove --force` refuses (a locked folder, or a tree deep
 enough that git reports "File name too long") falls back to removing the checkout itself, with
 the same hardened walker as upload folders (§7, "One walker") — never `remove_dir_all`, whose

@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use crate::agent::protocol::PermissionDecision;
 use crate::agent::state::PermissionMode;
-use crate::agent::supervisor::{DeleteError, ServerMsg, SpawnRequest, Supervisor};
+use crate::agent::supervisor::{DeleteError, DeleteOptions, ServerMsg, SpawnRequest, Supervisor};
 use crate::config::Config;
 use crate::remote::{Initiator, RemoteKey};
 use crate::repo::{clone, git, scan};
@@ -1527,7 +1527,11 @@ async fn delete_preview(
 ) -> ApiResult<Json<Value>> {
     let record = resolve(&state, &id).await?;
     let report = state.sup.delete_preview(&record.id).await?;
-    Ok(Json(json!({ "report": report })))
+    let remote_branch = state.sup.delete_remote_preview(&record.id).await?;
+    Ok(Json(json!({
+        "report": report,
+        "remote_branch": remote_branch.map(|r| r.to_string()),
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1536,6 +1540,15 @@ struct DeleteQuery {
     force: bool,
     #[serde(default)]
     delete_branch: bool,
+    #[serde(default)]
+    delete_remote_branch: bool,
+    /// Defaults to true: a client that does not ask keeps the old behaviour.
+    #[serde(default = "default_true")]
+    delete_worktree: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 async fn delete_agent(
@@ -1544,7 +1557,13 @@ async fn delete_agent(
     Query(q): Query<DeleteQuery>,
 ) -> ApiResult<Json<Value>> {
     let record = resolve(&state, &id).await?;
-    match state.sup.delete(&record.id, q.force, q.delete_branch).await {
+    let opts = DeleteOptions {
+        force: q.force,
+        delete_branch: q.delete_branch,
+        delete_remote_branch: q.delete_remote_branch,
+        delete_worktree: q.delete_worktree,
+    };
+    match state.sup.delete(&record.id, opts).await {
         Ok(()) => Ok(Json(json!({"ok": true}))),
         Err(DeleteError::Unsafe(refusal)) => Err(ApiError::conflict(json!({
             "error": refusal.message,

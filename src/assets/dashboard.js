@@ -312,9 +312,13 @@ async function remove(agent) {
   // many — not just the forced one below. Informational: a preview that cannot
   // be fetched does not stand in the way.
   let uploads = '';
+  // The agent's branch on its remote, e.g. "origin/sw_fix_it", when the server
+  // knows of one — only then is deleting it offered.
+  let remoteBranch = null;
   try {
     const preview = await api(`/api/agents/${agent.id}/delete_preview`);
     if (preview.report && preview.report.uploads) uploads = `\n\n${preview.report.uploads}.`;
+    remoteBranch = preview.remote_branch || null;
   } catch {
     uploads = '';
   }
@@ -322,10 +326,23 @@ async function remove(agent) {
   if (!confirm(`Delete "${agent.name}"?${keeps}${uploads}${spec}`)) return;
   // A branch the agent did not create is not ours to destroy, so it is not
   // even offered — the server refuses it too.
-  const deleteBranch = agent.branch && agent.branch_is_new !== false
-    ? confirm(`Also delete the branch ${agent.branch}?`)
+  const ours = agent.branch && agent.branch_is_new !== false;
+  const hasWorktree = agent.is_git && agent.uses_worktree;
+  // A worktree keeps its branch checked out, so the local branch can only go
+  // with it.
+  const deleteBranch = ours
+    ? confirm(`Also delete the local branch ${agent.branch}?${hasWorktree
+      ? '\n\nThis also deletes its worktree, which has the branch checked out.'
+      : ''}`)
     : false;
-  const qs = `?delete_branch=${deleteBranch}`;
+  const deleteRemoteBranch = ours && remoteBranch
+    ? confirm(`Also delete the remote branch ${remoteBranch}?\n\nThis pushes the deletion to the remote.`)
+    : false;
+  const deleteWorktree = hasWorktree && !deleteBranch
+    ? confirm(`Also delete the worktree at ${agent.work_path}?\n\nCancel keeps the folder on disk, with any uncommitted changes in it.`)
+    : true;
+  const qs = `?delete_branch=${deleteBranch}&delete_remote_branch=${deleteRemoteBranch}`
+    + `&delete_worktree=${deleteWorktree}`;
   try {
     await api(`/api/agents/${agent.id}${qs}`, { method: 'DELETE' });
   } catch (err) {

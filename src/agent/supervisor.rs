@@ -185,6 +185,32 @@ pub struct AgentView {
     pub subagents: Vec<Subagent>,
 }
 
+/// What a delete takes with it, beyond the agent itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeleteOptions {
+    /// Go ahead even though uncommitted or unpushed work would be lost.
+    pub force: bool,
+    /// Delete the agent's local branch, if we created it.
+    pub delete_branch: bool,
+    /// Delete the agent's branch on its remote, if we created it.
+    pub delete_remote_branch: bool,
+    /// Remove the agent's worktree, if it has one. A kept worktree keeps its
+    /// branch checked out, so it cannot be combined with `delete_branch`.
+    pub delete_worktree: bool,
+}
+
+impl Default for DeleteOptions {
+    /// What Delete always did: remove the worktree, keep the branches.
+    fn default() -> Self {
+        Self {
+            force: false,
+            delete_branch: false,
+            delete_remote_branch: false,
+            delete_worktree: true,
+        }
+    }
+}
+
 /// What a delete would destroy, when it is refused.
 #[derive(Debug, Clone, Serialize)]
 pub struct DeleteRefusal {
@@ -1393,7 +1419,7 @@ impl Supervisor {
     /// Inspect what a delete would cost, without changing anything.
     pub async fn delete_preview(&self, id: &str) -> Result<git::SafetyReport> {
         let record = self.require_agent(id).await?;
-        let mut report = safety_for(&record).await;
+        let mut report = safety_for(&record, None).await;
         report.uploads = self.uploads_note(id).await;
         Ok(report)
     }
@@ -1456,26 +1482,66 @@ impl Supervisor {
         }
     }
 
-    /// Remove an agent, its events and (when safe) its worktree.
+    /// The remote branch Delete would offer to remove: the agent's branch on
+    /// its remote, if we created that branch and the remote is known to have
+    /// it. Nothing contacts the remote.
+    pub async fn delete_remote_preview(&self, id: &str) -> Result<Option<git::RemoteBranch>> {
+        let record = self.require_agent(id).await?;
+        Ok(remote_branch_for(&record).await)
+    }
+
+    /// Remove an agent, its events and (when safe, unless asked to keep it)
+    /// its worktree.
     ///
-    /// Never commits, never pushes. The branch survives by default.
-    pub async fn delete(
-        &self,
-        id: &str,
-        force: bool,
-        delete_branch: bool,
-    ) -> Result<(), DeleteError> {
+    /// Never commits and never pushes work; the only push is the explicit
+    /// deletion of the remote branch. Both branches survive by default.
+    pub async fn delete(&self, id: &str, opts: DeleteOptions) -> Result<(), DeleteError> {
+        let DeleteOptions {
+            force,
+            delete_branch,
+            delete_remote_branch,
+            delete_worktree,
+        } = opts;
         let record = self
             .require_agent(id)
             .await
             .map_err(|e| DeleteError::Other(format!("{e:#}")))?;
+
+        let has_worktree = record.uses_worktree && record.is_git;
+        let keep_worktree = has_worktree && !delete_worktree;
+        if keep_worktree && delete_branch && record.branch.is_some() {
+            return Err(DeleteError::Other(format!(
+                "The branch {} is checked out in the worktree, so it cannot be deleted while \
+                 the worktree is kept.",
+                record.branch.as_deref().unwrap_or_default()
+            )));
+        }
 
         if self.is_running(id).await {
             self.stop(id).await.ok();
             self.await_stop(id, Self::teardown_deadline()).await;
         }
 
-        let mut report = safety_for(&record).await;
+        // Looked up before anything is deleted: the upstream is recorded on the
+        // local branch, and goes with it.
+        let remote = if delete_remote_branch {
+            remote_branch_for(&record).await
+        } else {
+            None
+        };
+
+        // A kept worktree keeps its changes and its branch, so nothing is lost.
+        // Otherwise, a commit is only safe on the remote branch if that branch
+        // is staying — or the local branch is, and still holds it.
+        let mut report = if keep_worktree {
+            git::SafetyReport {
+                safe: true,
+                ..Default::default()
+            }
+        } else {
+            let going = remote.as_ref().filter(|_| delete_branch);
+            safety_for(&record, going).await
+        };
         report.uploads = self.uploads_note(id).await;
         if !report.safe && !force {
             let message = report
@@ -1490,7 +1556,7 @@ impl Supervisor {
             })));
         }
 
-        if record.uses_worktree && record.is_git {
+        if has_worktree && delete_worktree {
             let repo = PathBuf::from(&record.repo_path);
             let work = PathBuf::from(&record.work_path);
             let result =
@@ -1519,8 +1585,8 @@ impl Supervisor {
         }
 
         // A branch we did not create is not ours to delete, whatever the
-        // request or the force flag says.
-        if delete_branch && record.is_git && !record.branch_is_new {
+        // request or the force flag says — locally or on the remote.
+        if (delete_branch || delete_remote_branch) && record.is_git && !record.branch_is_new {
             self.broadcast(ServerMsg::Notice {
                 agent_id: None,
                 level: "warn".to_string(),
@@ -1530,20 +1596,15 @@ impl Supervisor {
                     record.branch.as_deref().unwrap_or("the branch")
                 ),
             });
-        } else if delete_branch && let (true, Some(branch)) = (record.is_git, record.branch.clone())
-        {
-            let repo = PathBuf::from(&record.repo_path);
-            let result =
-                tokio::task::spawn_blocking(move || git::delete_branch(&repo, &branch, force))
-                    .await
-                    .map_err(|e| DeleteError::Other(e.to_string()))?;
-            if let Err(err) = result {
-                tracing::warn!(?err, "could not delete branch");
-                self.broadcast(ServerMsg::Notice {
-                    agent_id: None,
-                    level: "warn".to_string(),
-                    text: format!("Branch was kept: {err:#}"),
-                });
+        } else {
+            // The remote first, while the local branch still names its upstream.
+            if delete_remote_branch && let (true, Some(branch)) = (record.is_git, &record.branch) {
+                self.delete_remote(&record.repo_path, branch, remote)
+                    .await?;
+            }
+            if delete_branch && let (true, Some(branch)) = (record.is_git, record.branch.clone()) {
+                self.delete_local_branch(&record.repo_path, branch, force)
+                    .await?;
             }
         }
 
@@ -1611,6 +1672,62 @@ impl Supervisor {
         self.broadcast(ServerMsg::AgentRemoved {
             agent_id: record.id.clone(),
         });
+        Ok(())
+    }
+
+    /// Delete a branch on its remote. A failure is reported, not fatal.
+    async fn delete_remote(
+        &self,
+        repo: &str,
+        branch: &str,
+        remote: Option<git::RemoteBranch>,
+    ) -> Result<(), DeleteError> {
+        let Some(target) = remote else {
+            self.broadcast(ServerMsg::Notice {
+                agent_id: None,
+                level: "warn".to_string(),
+                text: format!(
+                    "No remote branch was deleted: {branch} has no known counterpart on a \
+                     remote. Fetch first if it was pushed from elsewhere."
+                ),
+            });
+            return Ok(());
+        };
+        let repo = PathBuf::from(repo);
+        let shown = target.to_string();
+        let result = tokio::task::spawn_blocking(move || git::delete_remote_branch(&repo, &target))
+            .await
+            .map_err(|e| DeleteError::Other(e.to_string()))?;
+        if let Err(err) = result {
+            tracing::warn!(?err, "could not delete the remote branch");
+            self.broadcast(ServerMsg::Notice {
+                agent_id: None,
+                level: "warn".to_string(),
+                text: format!("Remote branch {shown} was kept: {err:#}"),
+            });
+        }
+        Ok(())
+    }
+
+    /// Delete a local branch. A failure is reported, not fatal.
+    async fn delete_local_branch(
+        &self,
+        repo: &str,
+        branch: String,
+        force: bool,
+    ) -> Result<(), DeleteError> {
+        let repo = PathBuf::from(repo);
+        let result = tokio::task::spawn_blocking(move || git::delete_branch(&repo, &branch, force))
+            .await
+            .map_err(|e| DeleteError::Other(e.to_string()))?;
+        if let Err(err) = result {
+            tracing::warn!(?err, "could not delete branch");
+            self.broadcast(ServerMsg::Notice {
+                agent_id: None,
+                level: "warn".to_string(),
+                text: format!("Branch was kept: {err:#}"),
+            });
+        }
         Ok(())
     }
 
@@ -1694,7 +1811,10 @@ impl std::fmt::Display for DeleteError {
 /// A rootless agent (§6) and a plain folder land in the same arm: neither has a
 /// branch, a worktree or a repository to ask, so there is nothing on disk that
 /// Delete would take away.
-async fn safety_for(record: &AgentRecord) -> git::SafetyReport {
+///
+/// `going` is a remote branch the delete will remove along with the local one:
+/// commits only it holds count as lost.
+async fn safety_for(record: &AgentRecord, going: Option<&git::RemoteBranch>) -> git::SafetyReport {
     if !record.is_git {
         return git::SafetyReport {
             safe: true,
@@ -1706,8 +1826,15 @@ async fn safety_for(record: &AgentRecord) -> git::SafetyReport {
     let repo = PathBuf::from(&record.repo_path);
     let branch = record.branch.clone();
     let base = record.base_ref.clone();
+    let going = going.cloned();
     match tokio::task::spawn_blocking(move || {
-        git::safety_report(&work, &repo, branch.as_deref(), base.as_deref())
+        git::safety_report(
+            &work,
+            &repo,
+            branch.as_deref(),
+            base.as_deref(),
+            going.as_ref(),
+        )
     })
     .await
     {
@@ -1715,6 +1842,20 @@ async fn safety_for(record: &AgentRecord) -> git::SafetyReport {
         Ok(Err(err)) => git::SafetyReport::failed(format!("{err:#}")),
         Err(err) => git::SafetyReport::failed(err),
     }
+}
+
+/// The agent's branch on its remote, if the branch is ours to delete and the
+/// repository has seen it there.
+async fn remote_branch_for(record: &AgentRecord) -> Option<git::RemoteBranch> {
+    if !record.is_git || !record.branch_is_new {
+        return None;
+    }
+    let branch = record.branch.clone()?;
+    let repo = PathBuf::from(&record.repo_path);
+    tokio::task::spawn_blocking(move || git::remote_branch(&repo, &branch))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// The slugs of other agents whose worktree sits under `root`.
@@ -4718,7 +4859,9 @@ mod tests {
             deregister(&runners, &id, 1).await;
         });
 
-        sup.delete(&record.id, false, false).await.expect("delete");
+        sup.delete(&record.id, DeleteOptions::default())
+            .await
+            .expect("delete");
         assert_eq!(
             sup.running_count().await,
             0,
@@ -5179,13 +5322,77 @@ mod tests {
             Some(&*canonical.to_string_lossy())
         );
 
-        sup.delete(&record.id, true, false).await.expect("delete");
+        sup.delete(
+            &record.id,
+            DeleteOptions {
+                force: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("delete");
         assert!(!spec.exists(), "the spec goes with the agent");
 
         // An escape attempt is refused before anything is written.
         let mut req = spawn_req(&root);
         req.spec_file = Some("../state/x.md".to_string());
         assert!(sup.spawn_agent(req).await.is_err());
+    }
+
+    /// A kept worktree loses nothing, so its uncommitted changes do not stand
+    /// in the way — but it keeps the branch checked out, so the branch stays.
+    #[tokio::test]
+    async fn a_delete_can_keep_the_worktree_and_its_changes() {
+        let Some((dir, repo)) = repo_with_a_spare_branch() else {
+            return;
+        };
+        let wt = git::worktree_path(dir.path(), "repo", "keep");
+        git::add_worktree(&repo, &wt, "sw_keep", Some("main")).expect("worktree");
+        std::fs::write(wt.join("wip.txt"), "unsaved").expect("write");
+
+        let mut record = agent_record("keeper", &wt);
+        record.repo_path = repo.to_string_lossy().to_string();
+        record.is_git = true;
+        record.uses_worktree = true;
+        record.branch = Some("sw_keep".to_string());
+        record.base_ref = Some("main".to_string());
+        let db = Db::open_in_memory().expect("db");
+        db.insert_agent(&record).expect("insert");
+        let sup = Supervisor::new(db, Arc::new(RwLock::new(Config::default())));
+
+        let keep = DeleteOptions {
+            delete_worktree: false,
+            ..Default::default()
+        };
+        let both = DeleteOptions {
+            delete_branch: true,
+            ..keep
+        };
+        assert!(
+            matches!(sup.delete("keeper", both).await, Err(DeleteError::Other(_))),
+            "the branch cannot go while its worktree stays"
+        );
+        assert!(
+            matches!(
+                sup.delete("keeper", DeleteOptions::default()).await,
+                Err(DeleteError::Unsafe(_))
+            ),
+            "removing the worktree would lose the change"
+        );
+
+        sup.delete("keeper", keep).await.expect("delete");
+        assert!(
+            wt.join("wip.txt").exists(),
+            "the worktree and its change stay"
+        );
+        assert!(git::list_branches(&repo).contains(&"sw_keep".to_string()));
+        assert!(
+            sup.db()
+                .run(|db| db.get_agent("keeper"))
+                .await
+                .expect("get")
+                .is_none()
+        );
     }
 
     /// Delete has nothing to take off disk for a rootless agent, and must not
@@ -5195,7 +5402,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut record = agent_record("root-agent", dir.path());
         record.is_root = true;
-        let report = safety_for(&record).await;
+        let report = safety_for(&record, None).await;
         assert!(report.safe);
         assert!(report.branch_empty_or_merged);
         assert!(report.error.is_none(), "{:?}", report.error);
@@ -5834,7 +6041,9 @@ mod tests {
             )
         );
 
-        sup.delete("doomed", false, false).await.expect("delete");
+        sup.delete("doomed", DeleteOptions::default())
+            .await
+            .expect("delete");
         assert!(!doomed.exists(), "the folder is gone");
         assert!(!doomed_blobs.exists(), "and so are the private copies");
         assert_eq!(std::fs::read_to_string(&outside).expect("read"), "keep");
@@ -6053,7 +6262,9 @@ mod tests {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).expect("chmod");
         }
 
-        sup.delete("gopher", false, false).await.expect("delete");
+        sup.delete("gopher", DeleteOptions::default())
+            .await
+            .expect("delete");
         assert!(
             !sup.blobs_dir("gopher").exists(),
             "the private copies are gone"
