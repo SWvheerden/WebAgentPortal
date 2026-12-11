@@ -53,9 +53,15 @@ uploads. See DESIGN §7, "Attaching files".
 
 Set `bind` in `config.toml` to a private or tailnet address and run
 `claude-web pair`, which prints a QR code to scan. The server terminates no TLS,
-so it refuses to start on anything but loopback, RFC1918 or `100.64.0.0/10`:
-encryption and device authentication come from the VPN (Tailscale, in practice),
-and the paired key sits behind it. Loopback keeps its own listener either way.
+so it refuses to start on anything but loopback, RFC1918, `100.64.0.0/10` or the
+wildcard `0.0.0.0` / `::`: encryption and device authentication come from the VPN
+(Tailscale, in practice), and the paired key sits behind it. Loopback keeps its
+own listener either way.
+
+`bind = "0.0.0.0"` listens on every interface, public ones included, so only
+your firewall decides who can reach it. Use it on a machine behind one. Since a
+wildcard is not an address a phone can open, `pair` then needs the address to
+put in the QR code: put your tailnet IP or MagicDNS name first in `hostnames`.
 
 Only the hash of that key is stored, in `~/.claude-web/remote-key` (mode 0600),
 so the file is not itself a working credential. Pairing again replaces it

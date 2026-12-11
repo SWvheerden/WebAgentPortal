@@ -1707,9 +1707,15 @@ refuses any bind address outside:
 - loopback,
 - RFC1918 private ranges (`10/8`, `172.16/12`, `192.168/16`),
 - the carrier-grade NAT range `100.64.0.0/10`, which is where tailnet addresses
-  live.
+  live,
+- the wildcard `0.0.0.0` / `::`.
 
-A public bind is not a warning. It does not start.
+A specific public bind is not a warning. It does not start.
+
+The wildcard is the deliberate exception. It covers whatever public address the
+machine has, so choosing it hands the network edge to a firewall in front of the
+machine; it is for a machine that sits behind one. It still needs a paired key,
+like every non-loopback bind.
 
 ### Two credentials
 
@@ -1781,7 +1787,9 @@ so it does not sit in browser history either. This mirrors the existing
 read-from-URL-then-stash handling of `?t=` in `common.js`.
 
 The host part of that URL is the first configured `hostname` if any, otherwise
-the bind address. If a hostname is configured at all, that is the way in.
+the bind address. If a hostname is configured at all, that is the way in. A
+wildcard bind with no hostname is refused: `0.0.0.0` is not an address a device
+can open, so `pair` asks for the tailnet IP or name to be put in `hostnames`.
 
 **`pair` refuses to run without a terminal attached**, exiting non-zero. Its
 entire output is a secret. The startup path in §7 writes a 0600 file when stdout
@@ -1828,7 +1836,7 @@ hostnames = []            # extra names the Host header may carry
 
 `Config::validate` refuses to start when:
 
-- `bind` is outside loopback / RFC1918 / `100.64.0.0/10`, or
+- `bind` is outside loopback / RFC1918 / `100.64.0.0/10` / the wildcard, or
 - `bind` is non-loopback and no key file exists.
 
 Both errors name the config key or command that fixes them.
@@ -1847,6 +1855,11 @@ outright. Rebinding matters more remotely, not less, so the check widens rather
 than lifting: the allowlist becomes loopback, the configured bind address, and
 each configured hostname — on the port actually being served.
 
+On a wildcard bind the request may arrive on any of the machine's addresses, so
+every IP literal is accepted in place of "the configured bind address". That
+gives nothing to rebinding, which always arrives carrying the attacker's *name*;
+names are still held to the list.
+
 A hostile domain rebound to your tailnet address still arrives with
 `Host: evil.example`, which is on no list. `Origin` and `Sec-Fetch-Site` are
 unchanged; same-origin is same-origin wherever the page was served from.
@@ -1855,7 +1868,10 @@ Loopback keeps its own listener whatever `bind` says, so the local browser is
 still opened on the loopback tokened URL and the per-boot token still has
 somewhere it is legitimately presented. `bind` therefore *adds* a listener
 rather than replacing one — including for `::1`, which would otherwise be a
-value the config accepts and the server silently ignores.
+value the config accepts and the server silently ignores. The wildcard is the
+one exception: it already answers on loopback, and a second socket on
+`127.0.0.1` at the same port would collide with it on Linux, so it is a single
+listener.
 
 ### What a paired device may do
 
@@ -1919,9 +1935,11 @@ is the failure this catches:
    refused.
 2. The per-boot token is refused when the peer address is not loopback.
 3. A non-loopback bind refuses to start when no key file exists.
-4. A public-IP bind is refused by `Config::validate`.
-5. `Host` is accepted for loopback, the configured bind address and each
-   configured hostname, and refused for anything else.
+4. A specific public-IP bind is refused by `Config::validate`; the wildcard is
+   accepted.
+5. `Host` is accepted for loopback, the configured bind address (any IP literal,
+   on a wildcard bind) and each configured hostname, and refused for anything
+   else.
 6. The key file never contains the raw key.
 
 ### Dependencies

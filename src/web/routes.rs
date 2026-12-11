@@ -60,6 +60,8 @@ pub struct AppState {
 pub struct HostPolicy {
     port: u16,
     names: Vec<String>,
+    /// Bound to the wildcard, so any IP literal is one of ours (§12).
+    any_ip: bool,
 }
 
 impl HostPolicy {
@@ -83,7 +85,11 @@ impl HostPolicy {
                 .map(|h| h.trim().to_ascii_lowercase())
                 .filter(|h| !h.is_empty()),
         );
-        Self { port, names }
+        Self {
+            port,
+            names,
+            any_ip: bind.is_unspecified(),
+        }
     }
 
     /// Hosts we answer to, on the port we are actually serving.
@@ -100,7 +106,17 @@ impl HostPolicy {
             _ => (host, None),
         };
         let name = name.to_ascii_lowercase();
-        let name_ok = self.names.contains(&name);
+        // On a wildcard bind the address a request arrives on could be any of
+        // the machine's, so every IP literal is accepted. That keeps the
+        // rebinding defence: a rebound page carries its own *name* in `Host`,
+        // never an IP literal, and names are still held to the list.
+        let is_ip_literal = name
+            .strip_prefix('[')
+            .and_then(|n| n.strip_suffix(']'))
+            .unwrap_or(&name)
+            .parse::<IpAddr>()
+            .is_ok();
+        let name_ok = self.names.contains(&name) || (self.any_ip && is_ip_literal);
         let port_ok = match given_port {
             Some(p) => p == self.port,
             // A missing port means the scheme default.
@@ -2443,6 +2459,38 @@ console.log("ok");
         }
         assert!(policy.origin_allowed(Some("http://100.64.0.7:7717")));
         assert!(policy.origin_allowed(Some("http://laptop.tail-scale.ts.net:7717")));
+        assert!(!policy.origin_allowed(Some("http://evil.example:7717")));
+    }
+
+    /// A wildcard bind may be reached on any of the machine's addresses, so
+    /// any IP literal is answered for; a name still has to be configured.
+    #[test]
+    fn a_wildcard_bind_answers_to_any_address_but_only_configured_names() {
+        let policy = HostPolicy::new(
+            7717,
+            "0.0.0.0".parse().expect("ip"),
+            &["laptop.tail-scale.ts.net".to_string()],
+        );
+        for host in [
+            "127.0.0.1:7717",
+            "localhost:7717",
+            "[::1]:7717",
+            "100.64.0.7:7717",
+            "192.168.1.5:7717",
+            "[fd7a:115c:a1e0::1]:7717",
+            "laptop.tail-scale.ts.net:7717",
+        ] {
+            assert!(policy.host_allowed(Some(host)), "{host} must be allowed");
+        }
+        for host in [
+            "evil.example:7717",
+            "phone.tail-scale.ts.net:7717",
+            "100.64.0.7:9999",
+            "0x7f.1:7717",
+        ] {
+            assert!(!policy.host_allowed(Some(host)), "{host} must be refused");
+        }
+        assert!(policy.origin_allowed(Some("http://192.168.1.5:7717")));
         assert!(!policy.origin_allowed(Some("http://evil.example:7717")));
     }
 

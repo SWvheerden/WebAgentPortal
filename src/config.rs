@@ -240,7 +240,8 @@ impl Config {
             anyhow::bail!(
                 "bind = \"{}\" would put the control plane on a public address, and this server \
                  terminates no TLS. Bind loopback, a private address (10/8, 172.16/12, \
-                 192.168/16) or a tailnet address (100.64/10), and reach it over the VPN.",
+                 192.168/16), a tailnet address (100.64/10) or every interface (0.0.0.0), \
+                 and reach it over the VPN.",
                 self.bind
             );
         }
@@ -279,16 +280,21 @@ impl Config {
 
 /// May the server listen here?
 ///
-/// Loopback, the RFC1918 private ranges, and the carrier-grade NAT range
-/// `100.64.0.0/10`, which is where tailnet addresses live. Everything else —
-/// `0.0.0.0` included, since it covers whatever public address the machine
-/// happens to have — is refused.
+/// Loopback, the RFC1918 private ranges, the carrier-grade NAT range
+/// `100.64.0.0/10` (where tailnet addresses live), and the wildcard `0.0.0.0` /
+/// `::`. A specific public address is refused.
+///
+/// The wildcard covers whatever public address the machine happens to have, so
+/// choosing it is choosing to rely on a firewall in front of the machine rather
+/// than on the bind. It still needs a paired key, like any non-loopback bind.
 pub fn bind_allowed(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || is_cgnat(v4),
-        // No IPv6 tailnet or private range is offered: the one shape this
-        // supports is a v6 loopback bind, which is still local-only.
-        IpAddr::V6(v6) => v6.is_loopback(),
+        IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_unspecified() || v4.is_private() || is_cgnat(v4)
+        }
+        // No IPv6 tailnet or private range is offered: a v6 bind is loopback,
+        // which is still local-only, or the wildcard.
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
     }
 }
 
@@ -707,11 +713,10 @@ pinned_cli_version = "2.1.241"
         std::fs::write(&key, "0".repeat(64)).expect("write");
         for bind in [
             "8.8.8.8",
-            "0.0.0.0",
             "203.0.113.4",
             "100.128.0.1",
             "169.254.1.1",
-            "::",
+            "2001:db8::1",
             "not-an-ip",
             "example.com",
         ] {
@@ -733,6 +738,8 @@ pinned_cli_version = "2.1.241"
             "192.168.1.5",
             "100.64.0.7",
             "100.127.255.254",
+            "0.0.0.0",
+            "::",
         ] {
             let cfg = Config {
                 bind: bind.to_string(),

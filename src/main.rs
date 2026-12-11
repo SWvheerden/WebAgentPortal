@@ -214,7 +214,14 @@ async fn main() -> Result<()> {
     // Plainly, and without the durable key: it is never printed at startup and
     // never reaches an `open` command line, for the same reason the per-boot
     // token does not — an argv is readable by every process on the machine.
-    if !bind_ip.is_loopback() {
+    if bind_ip.is_unspecified() {
+        tracing::info!(%remote_addr, "claude-web is reachable from the network, on every interface");
+        println!("This portal is also reachable from the network, on every interface this");
+        println!("machine has, at port {port}. Nothing but your firewall decides which networks");
+        println!("can reach it.\n");
+        println!("Only devices paired with `claude-web pair` can use it. `claude-web unpair`");
+        println!("turns it off again.\n");
+    } else if !bind_ip.is_loopback() {
         tracing::info!(%remote_addr, "claude-web is reachable from the network");
         println!("This portal is also reachable from the network, at:\n");
         println!("    http://{remote_addr}/\n");
@@ -278,10 +285,15 @@ async fn main() -> Result<()> {
 /// else (§12). `bind` therefore adds a listener rather than replacing one — and
 /// it must actually add it, including for the `::1` case, or a configuration
 /// this accepts would be one it silently ignores.
+///
+/// The wildcard is the exception: it already covers loopback, and a second
+/// socket on `127.0.0.1` with the same port would collide with it on Linux.
 fn listen_addrs(bind_ip: IpAddr, port: u16) -> Vec<SocketAddr> {
     let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let bound = SocketAddr::new(bind_ip, port);
-    if bound == loopback {
+    if bind_ip.is_unspecified() {
+        vec![bound]
+    } else if bound == loopback {
         vec![loopback]
     } else {
         vec![loopback, bound]
@@ -304,6 +316,16 @@ fn run_command(command: &Command, config_path: &std::path::Path, port: Option<u1
                 .map(|h| h.trim())
                 .find(|h| !h.is_empty())
                 .unwrap_or(bind);
+            // A wildcard is where the server listens, not an address a phone
+            // can be sent to: the QR code needs a real one.
+            if host.parse::<IpAddr>().is_ok_and(|ip| ip.is_unspecified()) {
+                anyhow::bail!(
+                    "bind is \"{bind}\", which is every interface, not an address a device can \
+                     open. Add the one it should use to `hostnames` in {} — your tailnet IP \
+                     (`tailscale ip -4`) or MagicDNS name — and run `claude-web pair` again.",
+                    config_path.display()
+                );
+            }
             let host = match host.parse::<IpAddr>() {
                 // An IPv6 literal needs its brackets back in a URL.
                 Ok(IpAddr::V6(v6)) => format!("[{v6}]"),
@@ -418,8 +440,22 @@ mod tests {
             ]
         );
 
+        // The wildcard is one listener, which already answers on loopback.
+        assert_eq!(
+            listen_addrs("0.0.0.0".parse().expect("ip"), 7717),
+            vec!["0.0.0.0:7717".parse::<SocketAddr>().expect("addr")]
+        );
+
         // Every address `Config::validate` accepts gets a listener of its own.
-        for bind in ["::1", "10.0.0.4", "192.168.1.5", "172.16.9.9", "100.64.0.7"] {
+        for bind in [
+            "::1",
+            "10.0.0.4",
+            "192.168.1.5",
+            "172.16.9.9",
+            "100.64.0.7",
+            "0.0.0.0",
+            "::",
+        ] {
             let ip: IpAddr = bind.parse().expect("ip");
             assert!(
                 config::bind_allowed(ip),
